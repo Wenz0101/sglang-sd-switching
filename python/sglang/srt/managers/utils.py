@@ -71,6 +71,9 @@ class GenerationBatchResult:
     delay_sample_func: Optional[callable] = None
     future_indices: Optional[torch.Tensor] = None
     speculative_num_draft_tokens: Optional[int] = None
+    # Runtime SD state captured when this iteration was launched.  This keeps
+    # delayed overlap post-processing independent from a later control toggle.
+    speculative_decoding_enabled: Optional[bool] = None
 
     # Grammar FSM advance memoization (spec-v2 overlap). advance_grammar_fsm sets
     # these once — eagerly via the scheduler's grammar barrier inside verify(), or

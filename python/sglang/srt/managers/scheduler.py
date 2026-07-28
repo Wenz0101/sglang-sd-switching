@@ -170,6 +170,8 @@ from sglang.srt.managers.io_struct import (
     ShutdownReq,
     SlowDownReqInput,
     SlowDownReqOutput,
+    ToggleSpeculativeDecodingReqInput,
+    ToggleSpeculativeDecodingReqOutput,
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
     UnloadLoRAAdapterReqInput,
@@ -1210,6 +1212,12 @@ class Scheduler(
         self.session_controller = SessionController(self.tree_cache)
         self.forward_sleep_time = None
         self._engine_paused = False
+        self._runtime_spec_decoding_enabled = not self.spec_algorithm.is_none()
+        self._runtime_spec_decoding_requested = (
+            self._runtime_spec_decoding_enabled
+        )
+        self._runtime_spec_recovery_armed = False
+        self._runtime_spec_recovery_inflight = False
 
     def init_chunked_prefill(self):
         self.chunked_prefill_size = get_schedule().chunked_prefill_size
@@ -1680,6 +1688,10 @@ class Scheduler(
                 ),
                 (SlowDownReqInput, self.slow_down),
                 (
+                    ToggleSpeculativeDecodingReqInput,
+                    self.toggle_speculative_decoding,
+                ),
+                (
                     ProfileReq,
                     lambda req: self.profiler_manager._profile(req),
                 ),
@@ -1861,6 +1873,18 @@ class Scheduler(
             if self._engine_paused:
                 continue
 
+            self._apply_war_barrier()
+
+            # A mode transition must observe the previous iteration's CPU
+            # result before it changes batch preparation or recovery state.
+            processed_last_batch_early = False
+            if (
+                self._runtime_spec_transition_pending()
+                and len(self.result_queue) > 0
+            ):
+                pop_and_process()
+                processed_last_batch_early = True
+
             # Get the next batch to run
             plan = self.get_next_batch_to_run(
                 running_batch=self.running_batch, last_batch=self.last_batch
@@ -1874,7 +1898,7 @@ class Scheduler(
 
             # If we do not need to overlap the current batch with the last batch,
             # we can process the last batch immediately.
-            if disable_overlap_for_batch:
+            if disable_overlap_for_batch and not processed_last_batch_early:
                 pop_and_process()
                 # Opportunistic flush at the disable_overlap sync boundary:
                 # forward_stream is idle (prev forward drained, next not launched),
@@ -1897,7 +1921,10 @@ class Scheduler(
 
             # Process the last batch
             if self.last_batch:
-                if not disable_overlap_for_batch:
+                if (
+                    not disable_overlap_for_batch
+                    and not processed_last_batch_early
+                ):
                     pop_and_process()
             elif batch is None:
                 # When the server is idle, do self-check and re-init some states
@@ -2090,6 +2117,126 @@ class Scheduler(
             ps=self.ps,
             dp_tp_cpu_group=self.dp_tp_cpu_group,
             get_forward_ct=lambda: self.forward_ct,
+        )
+
+    def toggle_speculative_decoding(
+        self, recv_req: ToggleSpeculativeDecodingReqInput
+    ) -> ToggleSpeculativeDecodingReqOutput:
+        if self.draft_worker is None:
+            message = (
+                "Speculative decoding is not configured in this engine. "
+                "Ignoring toggle."
+            )
+            logger.warning(message)
+            return ToggleSpeculativeDecodingReqOutput(
+                success=False,
+                enabled=False,
+                message=message,
+            )
+
+        toggle = getattr(self.draft_worker, "toggle_speculative_decoding", None)
+        supported = getattr(
+            self.draft_worker, "_runtime_toggle_supported", False
+        )
+        if toggle is None or not supported:
+            message = (
+                f"Runtime speculative decoding toggle is not supported for "
+                f"{self.server_args.speculative_algorithm}."
+            )
+            logger.warning(message)
+            return ToggleSpeculativeDecodingReqOutput(
+                success=False,
+                enabled=True,
+                message=message,
+            )
+
+        self._runtime_spec_decoding_requested = recv_req.enabled
+        if (
+            not recv_req.enabled
+            and self._runtime_spec_recovery_armed
+            and not self._runtime_spec_recovery_inflight
+        ):
+            self._runtime_spec_recovery_armed = False
+            self.draft_worker.cancel_speculative_recovery()
+        success = True
+        enabled = self._runtime_spec_decoding_enabled
+        if recv_req.enabled == enabled:
+            message = "Speculative decoding state is unchanged."
+        elif not recv_req.enabled:
+            message = (
+                "Speculative decoding transition scheduled at the next safe "
+                "scheduler iteration boundary."
+            )
+        else:
+            message = (
+                "Speculative decoding will be enabled after one target-only "
+                "recovery iteration; no request will be re-prefilled."
+            )
+        return ToggleSpeculativeDecodingReqOutput(
+            success=success,
+            enabled=enabled,
+            message=message,
+        )
+
+    def _runtime_spec_transition_pending(self) -> bool:
+        return (
+            self._runtime_spec_decoding_requested
+            != self._runtime_spec_decoding_enabled
+        )
+
+    def _apply_runtime_spec_transition(self) -> None:
+        """Apply an SD/NONSD switch at a batch lifecycle boundary."""
+        if (
+            self._runtime_spec_recovery_inflight
+            and not self._runtime_spec_decoding_requested
+        ):
+            self._runtime_spec_recovery_inflight = False
+            self.draft_worker.cancel_speculative_recovery()
+
+        if not self._runtime_spec_transition_pending():
+            return
+
+        enabling = self._runtime_spec_decoding_requested
+        if enabling and self._runtime_spec_recovery_inflight:
+            # The preceding target-only iteration produced a fresh
+            # EagleDraftInput. Full speculation can start in this iteration.
+            self._runtime_spec_recovery_inflight = False
+        elif enabling and (
+            self.chunked_req is not None or not self.running_batch.is_empty()
+        ):
+            # Mirror vLLM's handoff: the first enabled iteration remains a
+            # one-token target decode and seeds the drafter for the next one.
+            self._runtime_spec_recovery_armed = True
+            self.draft_worker.prepare_speculative_recovery()
+            return
+
+        if (
+            not enabling
+            and self.enable_overlap
+            and not self.running_batch.is_empty()
+            and self.running_batch.use_speculative_decoding()
+        ):
+            # Spec-v2 carries accepted lengths in FutureMap. Ordinary decode
+            # preparation needs those lengths materialized immediately.
+            self.future_map.resolve_seq_lens_cpu(self.running_batch)
+
+        success, enabled, message = (
+            self.draft_worker.toggle_speculative_decoding(enabling)
+        )
+        if not success:
+            self._runtime_spec_decoding_requested = (
+                self._runtime_spec_decoding_enabled
+            )
+            logger.error("Failed to switch speculative decoding: %s", message)
+            return
+
+        self._runtime_spec_decoding_enabled = enabled
+        self._runtime_spec_recovery_armed = False
+        self.running_batch.speculative_decoding_enabled = enabled
+        logger.info(
+            "Speculative decoding switched to %s at scheduler iteration %s.",
+            "enabled" if enabled else "disabled",
+            self.forward_ct,
         )
 
     def init_weight_updater(self) -> None:
@@ -3421,7 +3568,16 @@ class Scheduler(
             if running_batch.is_empty():
                 running_batch.batch_is_full = False
 
-        if self.dllm_config is not None:
+        self._apply_runtime_spec_transition()
+
+        if (
+            self._runtime_spec_recovery_armed
+            and not running_batch.is_empty()
+            and self.chunked_req is None
+        ):
+            # Prioritize the active batch for the one-iteration handoff.
+            new_batch = None
+        elif self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch)
         elif self._should_defer_prefill():
             new_batch = None
@@ -3433,7 +3589,7 @@ class Scheduler(
         need_mlp_sync = self.require_mlp_sync
         if (
             need_mlp_sync
-            and not self.spec_algorithm.is_none()
+            and self._runtime_spec_decoding_enabled
             and not get_spec().speculative_skip_dp_mlp_sync
         ):
             # NOTE: This branch makes sure prefill and decode batches will not be mixed when spec and dp-attn is enabled.
@@ -3475,6 +3631,9 @@ class Scheduler(
         )
 
         if ret:
+            if self._runtime_spec_recovery_armed:
+                ret.speculative_recovery_iteration = True
+                ret.speculative_decoding_enabled = False
             set_schedule_time_batch(ret)
             if self.enable_fpm:
                 ret.fpm_start_time = self._fpm_batch_t0
@@ -3772,6 +3931,9 @@ class Scheduler(
             self.spec_algorithm,
             chunked_req=self.chunked_req,
         )
+        new_batch.speculative_decoding_enabled = (
+            self._runtime_spec_decoding_enabled
+        )
 
         new_batch.contains_last_prefill_chunk = (
             self.chunked_req is None or len(can_run_list) != 1
@@ -3868,6 +4030,9 @@ class Scheduler(
 
     def update_running_batch(self, batch: ScheduleBatch) -> Optional[ScheduleBatch]:
         """Update the current running decoding batch."""
+        batch.speculative_decoding_enabled = (
+            self._runtime_spec_decoding_enabled
+        )
         initial_bs = batch.batch_size()
 
         batch.filter_batch()
@@ -3984,7 +4149,10 @@ class Scheduler(
            passes overlap=False.
         """
         # 1. snapshot
-        snapshot_v2_full = not batch.spec_algorithm.is_none()
+        snapshot_v2_full = (
+            batch.use_speculative_decoding()
+            or batch.speculative_recovery_iteration
+        )
         sched_snapshot = (
             {f.name: getattr(batch, f.name) for f in dataclasses.fields(batch)}
             if snapshot_v2_full
@@ -4039,6 +4207,13 @@ class Scheduler(
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             for req in batch.reqs:
                 self.maybe_send_cached_prefix_chunk(req)
+        use_speculative_decoding = batch.use_speculative_decoding()
+        is_speculative_recovery = batch.speculative_recovery_iteration
+        generation_worker = (
+            self.model_worker
+            if use_speculative_decoding or is_speculative_recovery
+            else self.tp_worker
+        )
 
         # Run forward
         if self.is_generation:
@@ -4064,7 +4239,7 @@ class Scheduler(
                         # draft_extend) so schedule prep can overlap with draft_extend.
                         # Non-spec has no later work — scheduler publishes after return.
                         fwd_kwargs = {}
-                        if not batch.spec_algorithm.is_none():
+                        if use_speculative_decoding or is_speculative_recovery:
                             fwd_kwargs["on_publish"] = partial(
                                 self.future_map.publish, future_indices
                             )
@@ -4076,12 +4251,31 @@ class Scheduler(
                                 fwd_kwargs["grammar_barrier"] = (
                                     self._advance_pending_grammar
                                 )
+                            }
+                            if (
+                                use_speculative_decoding
+                                or is_speculative_recovery
+                            )
+                            else {}
+                        )
 
                         # FIXME: pp is not compatible with overlap
-                        batch_result = self.model_worker.forward_batch_generation(
-                            batch, **fwd_kwargs
-                        )
-                        if batch.spec_algorithm.is_none():
+                        if is_speculative_recovery:
+                            batch_result = (
+                                generation_worker.forward_batch_generation_recovery(
+                                    batch, **fwd_kwargs
+                                )
+                            )
+                        else:
+                            batch_result = (
+                                generation_worker.forward_batch_generation(
+                                    batch, **fwd_kwargs
+                                )
+                            )
+                        if (
+                            not use_speculative_decoding
+                            and not is_speculative_recovery
+                        ):
                             self.future_map.publish(future_indices, batch.seq_lens + 1)
                         # Park any refs the worker wants kept alive 2 iters
                         # (cross-stream tensor lifetime; pinned in the same
@@ -4133,7 +4327,7 @@ class Scheduler(
                 # Next-iter input_ids relayed via future_map.
                 batch.input_ids = None
 
-                if not batch.spec_algorithm.is_none():
+                if use_speculative_decoding or is_speculative_recovery:
                     batch.spec_info = batch_result.next_draft_input
                     batch.spec_info.future_dsa_topk_indices_available = (
                         batch.spec_info.dsa_topk_indices is not None
@@ -4145,14 +4339,21 @@ class Scheduler(
                 self._relay_forward_payload(batch, batch.req_pool_indices, batch_result)
                 batch.input_ids = None
                 self._copy_auxiliary_output_to_cpu(batch, batch_result)
-            elif not batch.spec_algorithm.is_none():
+            elif use_speculative_decoding or is_speculative_recovery:
                 # Non-overlap: drive the V2 worker synchronously (no
                 # future_map relay / on_publish).
                 resolve_forward_inputs(batch, self.future_map)
                 with self._forward_isolation(batch, overlap=False):
-                    batch_result = self.model_worker.forward_batch_generation(
-                        batch, pp_proxy_tensors=pp_proxy_tensors
-                    )
+                    if is_speculative_recovery:
+                        batch_result = (
+                            generation_worker.forward_batch_generation_recovery(
+                                batch, pp_proxy_tensors=pp_proxy_tensors
+                            )
+                        )
+                    else:
+                        batch_result = generation_worker.forward_batch_generation(
+                            batch, pp_proxy_tensors=pp_proxy_tensors
+                        )
                 # The isolation restore reverted the worker's in-forward SB edits;
                 # re-apply what must carry to the next iter.
                 batch.spec_info = batch_result.next_draft_input
@@ -4174,11 +4375,11 @@ class Scheduler(
             else:
                 kwargs = (
                     {"pp_proxy_tensors": pp_proxy_tensors}
-                    if self.spec_algorithm.is_none()
+                    if not use_speculative_decoding
                     else {}
                 )
                 resolve_forward_inputs(batch, self.future_map)
-                batch_result = self.model_worker.forward_batch_generation(
+                batch_result = generation_worker.forward_batch_generation(
                     batch, **kwargs
                 )
                 if batch_result.has_sampled_token_ids:
@@ -4208,6 +4409,12 @@ class Scheduler(
             else:
                 batch_result.extend_logprob_start_len_per_req = None
 
+            batch_result.speculative_decoding_enabled = (
+                use_speculative_decoding
+            )
+            if is_speculative_recovery:
+                self._runtime_spec_recovery_armed = False
+                self._runtime_spec_recovery_inflight = True
             ret = batch_result
         else:  # embedding or reward model
             if self.enable_overlap:

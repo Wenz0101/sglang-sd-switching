@@ -20,7 +20,7 @@ import gc
 import logging
 from abc import abstractmethod
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, List, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Tuple
 
 from sglang.srt.model_executor.runner.base_runner import BaseRunner
 from sglang.srt.runtime_context import (
@@ -62,15 +62,24 @@ def freeze_gc(enable_cudagraph_gc: bool):
 
 
 def get_batch_sizes_to_capture(
-    model_runner: ModelRunner, captured_req_width: int = 1
+    model_runner: ModelRunner,
+    captured_req_width: int = 1,
+    *,
+    capture_bs_override: Optional[Sequence[int]] = None,
 ) -> Tuple[List[int], List[int]]:
     """Build the (capture_bs, compile_bs) lists for the decode runner.
 
-    Filters cuda_graph_config[decode].bs by attention-tp/cp alignment
-    constraints and clamps to req_to_token_pool.size.
+    Filters either cuda_graph_config[decode].bs or a runner-local override by
+    attention-tp/cp alignment constraints and clamps to
+    req_to_token_pool.size.
     """
 
-    capture_bs = list(get_exec().graph.cuda_graph_config.decode.bs)
+    capture_bs = list(
+        get_exec().graph.cuda_graph_config.decode.bs
+        if capture_bs_override is None
+        else capture_bs_override
+    )
+    assert len(capture_bs) > 0 and min(capture_bs) > 0, f"{capture_bs=}"
     num_max_requests = model_runner.req_to_token_pool.size
 
     mul_base = get_cuda_graph_batch_size_alignment()

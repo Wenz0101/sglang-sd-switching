@@ -40,7 +40,11 @@ from sglang.srt.model_executor.cuda_graph_config import (
     Phase,
     check_cuda_graph_backend,
 )
-from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode, ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import (
+    CaptureHiddenMode,
+    ForwardBatch,
+    ForwardMode,
+)
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.runner import (
     DecodeCudaGraphRunner,
@@ -120,6 +124,35 @@ from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
 
 _is_cpu = is_cpu()
 _is_npu = is_npu()
+_NONSD_CUDA_GRAPH_MAX_BS = 128
+
+
+def _generate_nonsd_cuda_graph_batch_sizes(
+    max_bs: int = _NONSD_CUDA_GRAPH_MAX_BS,
+    *,
+    disable_padding: bool = False,
+) -> List[int]:
+    """Generate runner-local NONSD buckets without expanding SD graphs."""
+    if max_bs <= 0:
+        raise ValueError(f"max_bs must be positive, got {max_bs}")
+
+    if disable_padding:
+        capture_bs = list(range(1, max_bs + 1))
+    else:
+        # The two target-only runners coexist with all SD graphs. Use
+        # power-of-two buckets to keep their private graph pools small while
+        # padding still makes every raw batch size up to max_bs graphable.
+        capture_bs = []
+        bs = 1
+        while bs <= max_bs:
+            capture_bs.append(bs)
+            bs *= 2
+        if max_bs not in capture_bs:
+            capture_bs.append(max_bs)
+
+    return sorted(set(capture_bs))
+
+
 _is_cuda = is_cuda()
 _is_musa = is_musa()
 _is_hip = is_hip()
@@ -1104,6 +1137,23 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 config_path=get_spec().speculative_adaptive_config,
             )
 
+        # Runtime SD toggling keeps the latest speculative state intact and
+        # pre-builds a separate target-only attention/CUDA-graph state.  The
+        # disabled path is therefore ordinary DECODE, not zero-step
+        # TARGET_VERIFY.
+        self.speculative_decoding_enabled = True
+        self._runtime_toggle_supported = (
+            self.speculative_algorithm
+            in (SpeculativeAlgorithm.EAGLE, SpeculativeAlgorithm.EAGLE3)
+            and self.topk == 1
+            and self.speculative_num_steps > 0
+        )
+        self._enabled_runtime_state: Optional[SpecRuntimeState] = None
+        self._target_only_attn_backend = None
+        self._target_only_graph_runner = None
+        self._target_recovery_attn_backend = None
+        self._target_recovery_graph_runner = None
+
         # Some dummy tensors
         self.num_new_pages_per_topk = torch.empty(
             (), dtype=torch.int64, device=self.device
@@ -1131,8 +1181,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
 
     def init_cuda_graphs(self):
         super().init_cuda_graphs()
-        # Build adaptive runtime states after target and draft backends exist.
-        if self.adaptive_controller is not None:
+        # Build all alternate runtime states after target and draft backends exist.
+        if self.adaptive_controller is not None or self._runtime_toggle_supported:
             with (
                 self._draft_worker.draft_tp_context(
                     self._draft_worker.draft_runner.tp_group
@@ -1140,25 +1190,194 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 speculative_moe_backend_context(),
                 speculative_moe_a2a_backend_context(),
             ):
-                self.adaptive_controller.register(
-                    SpecRuntimeState(
-                        speculative_num_steps=self.speculative_num_steps,
-                        speculative_num_draft_tokens=self.speculative_num_draft_tokens,
-                        draft_attn_backend=self._draft_worker.draft_attn_backend,
-                        cuda_graph_runner=self._draft_worker.cuda_graph_runner,
-                        target_attn_backend=self._target_worker.model_runner.attn_backend,
-                        target_graph_runner=self._target_worker.model_runner.decode_cuda_graph_runner,
-                        draft_extend_attn_backend=self._draft_worker.draft_extend_attn_backend,
-                        cuda_graph_runner_for_draft_extend=self._draft_worker.cuda_graph_runner_for_draft_extend,
+                initial_state = self._capture_runtime_state()
+                if self.adaptive_controller is not None:
+                    self.adaptive_controller.register(initial_state)
+                    self.adaptive_controller.init_states(
+                        cuda_graph_bs=(
+                            None
+                            if self.server_args.disable_cuda_graph
+                            else self.server_args.cuda_graph_bs_decode
+                        ),
                     )
+
+                if self._runtime_toggle_supported:
+                    self._enabled_runtime_state = self._capture_runtime_state()
+
+        if self._runtime_toggle_supported:
+            (
+                self._target_only_attn_backend,
+                self._target_only_graph_runner,
+                self._target_recovery_attn_backend,
+                self._target_recovery_graph_runner,
+            ) = self._build_target_only_runtime_state()
+
+    def _build_target_only_runtime_state(self):
+        """Build an ordinary target DECODE backend and graph.
+
+        ModelRunner is configured as speculative for the lifetime of this
+        engine. Temporarily presenting it as non-speculative is necessary so
+        DecodeCudaGraphRunner captures one token per request in DECODE mode
+        with no EagleVerifyInput.
+        """
+        tic = time.perf_counter()
+        target_model_runner = self._target_worker.model_runner
+        original_algorithm = target_model_runner.spec_algorithm
+        original_return_hidden_states = (
+            target_model_runner.server_args.enable_return_hidden_states
+        )
+        nonsd_capture_bs = _generate_nonsd_cuda_graph_batch_sizes(
+            disable_padding=target_model_runner.server_args.disable_cuda_graph_padding
+        )
+        target_model_runner.spec_algorithm = SpeculativeAlgorithm.NONE
+        try:
+            def build_target_state(return_hidden_states: bool):
+                target_model_runner.server_args.enable_return_hidden_states = (
+                    return_hidden_states
                 )
-                self.adaptive_controller.init_states(
-                    cuda_graph_bs=(
-                        None
-                        if check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
-                        else get_exec().graph.cuda_graph_bs_decode
-                    ),
-                )
+                backup_init = target_model_runner.init_new_workspace
+                try:
+                    # SD, ordinary NONSD and recovery NONSD are mutually
+                    # exclusive runtime states. Their attention metadata must
+                    # be independent, but FlashInfer's scratch workspace can
+                    # safely be shared and otherwise costs 512 MiB per backend
+                    # for Qwen3.
+                    attn_backend = target_model_runner._get_attention_backend(
+                        init_new_workspace=False
+                    )
+                finally:
+                    target_model_runner.init_new_workspace = backup_init
+
+                graph_runner = None
+                if not check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED):
+                    TargetGraphRunnerCls = (
+                        NPUGraphRunner if _is_npu else DecodeCudaGraphRunner
+                    )
+                    graph_runner_kwargs = {"attn_backend": attn_backend}
+                    if not _is_npu:
+                        graph_runner_kwargs["capture_bs_override"] = nonsd_capture_bs
+                    graph_runner = TargetGraphRunnerCls(
+                        target_model_runner, **graph_runner_kwargs
+                    )
+                return attn_backend, graph_runner
+
+            target_attn_backend, target_graph_runner = build_target_state(
+                original_return_hidden_states
+            )
+            if original_return_hidden_states:
+                recovery_attn_backend = target_attn_backend
+                recovery_graph_runner = target_graph_runner
+            else:
+                (
+                    recovery_attn_backend,
+                    recovery_graph_runner,
+                ) = build_target_state(True)
+        finally:
+            target_model_runner.spec_algorithm = original_algorithm
+            target_model_runner.server_args.enable_return_hidden_states = (
+                original_return_hidden_states
+            )
+
+        log_info_on_rank0(
+            logger,
+            "Built target-only runtime state: "
+            f"NONSD CUDA graph batch sizes={nonsd_capture_bs}, "
+            f"elapsed={time.perf_counter() - tic:.2f}s",
+        )
+        return (
+            target_attn_backend,
+            target_graph_runner,
+            recovery_attn_backend,
+            recovery_graph_runner,
+        )
+
+    def prepare_speculative_recovery(self) -> None:
+        """Select the qlen=1 target graph that returns recovery hidden states."""
+        target_model_runner = self._target_worker.model_runner
+        target_model_runner.spec_algorithm = SpeculativeAlgorithm.NONE
+        target_model_runner.attn_backend = self._target_recovery_attn_backend
+        target_model_runner.decode_cuda_graph_runner = (
+            self._target_recovery_graph_runner
+        )
+
+    def cancel_speculative_recovery(self) -> None:
+        """Restore the low-overhead target-only graph without enabling SD."""
+        target_model_runner = self._target_worker.model_runner
+        target_model_runner.spec_algorithm = SpeculativeAlgorithm.NONE
+        target_model_runner.attn_backend = self._target_only_attn_backend
+        target_model_runner.decode_cuda_graph_runner = (
+            self._target_only_graph_runner
+        )
+
+    def _capture_runtime_state(self) -> SpecRuntimeState:
+        return SpecRuntimeState(
+            speculative_num_steps=self.speculative_num_steps,
+            speculative_num_draft_tokens=self.speculative_num_draft_tokens,
+            draft_attn_backend=self._draft_worker.draft_attn_backend,
+            cuda_graph_runner=self._draft_worker.cuda_graph_runner,
+            target_attn_backend=self._target_worker.model_runner.attn_backend,
+            target_graph_runner=(
+                self._target_worker.model_runner.decode_cuda_graph_runner
+            ),
+            draft_extend_attn_backend=self._draft_worker.draft_extend_attn_backend,
+            cuda_graph_runner_for_draft_extend=(
+                self._draft_worker.cuda_graph_runner_for_draft_extend
+            ),
+        )
+
+    def toggle_speculative_decoding(self, enabled: bool) -> tuple[bool, bool, str]:
+        """Switch the state used by the next scheduler iteration."""
+        if not self._runtime_toggle_supported:
+            message = (
+                "Runtime speculative decoding toggle currently supports only "
+                "EAGLE/EAGLE3 with speculative_eagle_topk=1."
+            )
+            return False, self.speculative_decoding_enabled, message
+
+        if (
+            self._enabled_runtime_state is None
+            or self._target_only_attn_backend is None
+        ):
+            message = "Runtime speculative decoding states are not initialized."
+            return False, self.speculative_decoding_enabled, message
+
+        if enabled == self.speculative_decoding_enabled:
+            return True, enabled, "Speculative decoding state is unchanged."
+
+        if enabled:
+            self._target_worker.model_runner.spec_algorithm = (
+                self.speculative_algorithm
+            )
+            self.apply_runtime_state(self._enabled_runtime_state)
+        else:
+            # Preserve the latest adaptive SD state so re-enabling resumes the
+            # exact configuration active at this iteration boundary.
+            self._enabled_runtime_state = self._capture_runtime_state()
+            target_model_runner = self._target_worker.model_runner
+            target_model_runner.spec_algorithm = SpeculativeAlgorithm.NONE
+            target_model_runner.attn_backend = self._target_only_attn_backend
+            target_model_runner.decode_cuda_graph_runner = (
+                self._target_only_graph_runner
+            )
+
+        self.speculative_decoding_enabled = enabled
+        return (
+            True,
+            enabled,
+            f"Speculative decoding {'enabled' if enabled else 'disabled'}.",
+        )
+
+    @property
+    def target_worker(self):
+        return self._target_worker
+
+    @property
+    def draft_worker(self):
+        return self._draft_worker
+
+    def clear_cache_pool(self):
+        # allocator and kv cache pool are shared with target worker, which are cleared in scheduler
+        pass
 
     def forward_batch_generation(
         self,
@@ -1268,6 +1487,60 @@ class EAGLEWorkerV2(BaseSpecWorker):
 
             return batch_output
 
+    def forward_batch_generation_recovery(
+        self, batch: ScheduleBatch, on_publish=None
+    ):
+        """Seed Eagle state in one target-only iteration after NONSD.
+
+        This mirrors vLLM's first enabled iteration: execute one ordinary
+        target token, then use its hidden state and sampled token to advance
+        the draft model. No prompt replay or request retraction is needed.
+        """
+        batch.capture_hidden_mode = CaptureHiddenMode.FULL
+        batch_output = self.target_worker.forward_batch_generation(batch)
+        batch_output.new_seq_lens = batch.seq_lens
+
+        if on_publish is not None:
+            on_publish(batch_output.new_seq_lens)
+
+        if batch.forward_mode.is_decode():
+            bs = batch.batch_size()
+            if batch.seq_lens_cpu is None:
+                batch.prefix_lens = batch.seq_lens.to(torch.int32) - 1
+                batch.extend_lens = torch.ones(
+                    bs,
+                    dtype=torch.int32,
+                    device=batch.seq_lens.device,
+                )
+            else:
+                batch.prefix_lens = (batch.seq_lens_cpu - 1).tolist()
+                batch.extend_lens = [1] * bs
+            batch.extend_num_tokens = bs
+            batch.forward_mode = ForwardMode.EXTEND
+
+        # ForwardBatch.init_new inside draft-extend must expose the configured
+        # Eagle algorithm even though the target half of this iteration was
+        # deliberately ordinary decode.
+        batch.speculative_decoding_enabled = True
+        with (
+            self.draft_worker.draft_tp_context(
+                self.draft_worker.draft_runner.tp_group
+            ),
+            speculative_moe_backend_context(),
+            speculative_moe_a2a_backend_context(),
+            spec_stage_span("draft_recovery"),
+        ):
+            batch_output.next_draft_input = (
+                self.draft_worker._draft_extend_for_prefill(
+                    batch,
+                    batch_output.logits_output.hidden_states,
+                    batch_output.next_token_ids,
+                    batch_output.logits_output.mm_input_embeds,
+                )
+            )
+
+        return batch_output
+
     def _build_trivial_verify_input(self, batch: ScheduleBatch) -> EagleVerifyInput:
         """Build a 1-node EagleVerifyInput rooted at the previous bonus token.
 
@@ -1356,13 +1629,19 @@ class EAGLEWorkerV2(BaseSpecWorker):
     def on_verify_complete_cpu(
         self, num_correct_drafts_per_req: list[int], batch_size: int = 0
     ) -> None:
-        if self.adaptive_controller is not None:
+        if (
+            self.speculative_decoding_enabled
+            and self.adaptive_controller is not None
+        ):
             self.adaptive_controller.on_verify_complete(
                 num_correct_drafts_per_req, batch_size=batch_size
             )
 
     def activate_step_by_batch(self, batch_size: int) -> None:
-        if self.adaptive_controller is not None:
+        if (
+            self.speculative_decoding_enabled
+            and self.adaptive_controller is not None
+        ):
             self.adaptive_controller.activate_step_by_batch(batch_size)
 
     # -- Adaptive speculative decoding protocol --
@@ -1447,12 +1726,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
 
     def apply_runtime_state(self, state: SpecRuntimeState) -> None:
         """Apply a pre-built runtime state to this worker."""
-        if self.speculative_num_steps == state.speculative_num_steps:
-            return
-
         log_info_on_rank0(
             logger,
-            "Switch adaptive runtime state: "
+            "Switch speculative runtime state: "
             f"steps {self.speculative_num_steps} -> {state.speculative_num_steps}, "
             f"draft_tokens {self.speculative_num_draft_tokens} -> "
             f"{state.speculative_num_draft_tokens}",

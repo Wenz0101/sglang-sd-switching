@@ -2271,6 +2271,13 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     # Speculative decoding
     spec_algorithm: SpeculativeAlgorithm = None
+    # Runtime snapshot for this scheduler iteration. The engine may be
+    # configured with a speculative algorithm while this particular batch is
+    # intentionally executed by the target worker as an ordinary batch.
+    speculative_decoding_enabled: bool = True
+    # First iteration when switching NONSD -> SD. It executes one ordinary
+    # target token and seeds EagleDraftInput for the following SD iteration.
+    speculative_recovery_iteration: bool = False
 
     # Whether to return hidden states
     return_hidden_states: bool = False
@@ -2369,6 +2376,22 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     def is_dllm(self):
         return self.dllm_config is not None
+
+    def use_speculative_decoding(self) -> bool:
+        return (
+            self.speculative_decoding_enabled
+            and self.spec_algorithm is not None
+            and not self.spec_algorithm.is_none()
+        )
+
+    def effective_spec_algorithm(self) -> SpeculativeAlgorithm:
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        return (
+            self.spec_algorithm
+            if self.use_speculative_decoding()
+            else SpeculativeAlgorithm.NONE
+        )
 
     def grammar_needs_sync(self) -> bool:
         """Whether grammar forces this batch onto the synchronous path, i.e. the
@@ -2997,7 +3020,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             else [self.reqs[i] for i in selected_indices]
         )
 
-        if self.spec_algorithm.is_none():
+        if not self.use_speculative_decoding():
             new_pages = sum(
                 1 for r in requests if r.kv.kv_committed_len % page_size == 0
             )
@@ -3293,7 +3316,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         if hasattr(self, "attn_cp_metadata") and self.attn_cp_metadata is not None:
             self.attn_cp_metadata = None
 
-        if not self.spec_algorithm.is_none():
+        if self.use_speculative_decoding():
             # Spec decoding owns decode preparation (allocation, seq-lens bookkeeping).
             from sglang.srt.speculative.spec_utils import spec_prepare_for_decode
 
@@ -3549,6 +3572,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             return_hidden_states_mode=self.return_hidden_states_mode,
             decoding_reqs=self.decoding_reqs,
             spec_algorithm=self.spec_algorithm,
+            speculative_decoding_enabled=self.speculative_decoding_enabled,
+            speculative_recovery_iteration=self.speculative_recovery_iteration,
             spec_info=self.spec_info,
             global_num_tokens=self.global_num_tokens,
             global_num_tokens_for_logprob=self.global_num_tokens_for_logprob,

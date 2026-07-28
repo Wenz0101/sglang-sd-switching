@@ -1667,6 +1667,18 @@ class FlushCacheReqOutput(BaseReq, kw_only=True):
     message: str = ""
 
 
+@dataclass
+class ToggleSpeculativeDecodingReqInput(BaseReq):
+    enabled: bool
+
+
+@dataclass
+class ToggleSpeculativeDecodingReqOutput(BaseReq):
+    success: bool
+    enabled: bool
+    message: str = ""
+
+
 class AddExternalCorpusReqInput(BaseReq, kw_only=True):
     corpus_id: Optional[str] = None
     file_path: Optional[str] = None

@@ -64,6 +64,8 @@ from sglang.srt.managers.io_struct import (
     SetInternalStateReqOutput,
     SlowDownReqInput,
     SlowDownReqOutput,
+    ToggleSpeculativeDecodingReqInput,
+    ToggleSpeculativeDecodingReqOutput,
     UnloadLoRAAdapterReqInput,
     UnloadLoRAAdapterReqOutput,
     UpdateWeightsFromDistributedReqInput,
@@ -115,6 +117,7 @@ _COMMUNICATOR_SPECS = [
     ("check_weights", CheckWeightsReqOutput),
     ("slow_down", SlowDownReqOutput),
     ("flush_cache", FlushCacheReqOutput),
+    ("toggle_speculative_decoding", ToggleSpeculativeDecodingReqOutput),
     ("add_external_corpus", AddExternalCorpusReqOutput),
     ("remove_external_corpus", RemoveExternalCorpusReqOutput),
     ("list_external_corpora", ListExternalCorporaReqOutput),
@@ -188,6 +191,25 @@ class TokenizerControlMixin:
             getattr(self, f"{spec[0]}_communicator").set_fan_out(worker_count)
 
         self.get_internal_state_communicator.set_fan_out(control_fan_out)
+
+    async def toggle_speculative_decoding(
+        self: TokenizerManager, enabled: bool
+    ) -> ToggleSpeculativeDecodingReqOutput:
+        """Enable or disable speculative decoding at the next scheduler iteration."""
+        self.auto_create_handle_loop()
+        results = await self.toggle_speculative_decoding_communicator(
+            ToggleSpeculativeDecodingReqInput(enabled=enabled)
+        )
+        all_success, all_message = FanOutCommunicator.merge_results(results)
+        actual_enabled = results[0].enabled
+        if any(result.enabled != actual_enabled for result in results[1:]):
+            all_success = False
+            all_message += " | Scheduler ranks reported inconsistent states."
+        return ToggleSpeculativeDecodingReqOutput(
+            success=all_success,
+            enabled=actual_enabled,
+            message=all_message,
+        )
 
     async def add_external_corpus(
         self: TokenizerManager, obj: AddExternalCorpusReqInput

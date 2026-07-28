@@ -806,7 +806,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             can_run_dp_prefill_cuda_graph=batch.can_run_dp_prefill_cuda_graph,
             global_forward_mode=batch.global_forward_mode,
             is_prefill_only=batch.is_prefill_only,
-            spec_algorithm=batch.spec_algorithm,
+            spec_algorithm=batch.effective_spec_algorithm(),
             capture_hidden_mode=capture_hidden_mode,
             return_hidden_states_before_norm=return_hidden_states_before_norm,
             tbo_split_seq_index=batch.tbo_split_seq_index,
@@ -820,7 +820,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             rids=[req.rid for req in batch.reqs],
             # Compound (carry their own device tensors)
             sampling_info=batch.sampling_info,
-            spec_info=batch.spec_info,
+            spec_info=(
+                batch.spec_info if batch.use_speculative_decoding() else None
+            ),
         )
 
         ret._maybe_init_non_generation_fields(batch)

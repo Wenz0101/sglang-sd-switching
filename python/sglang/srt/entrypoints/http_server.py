@@ -140,6 +140,7 @@ from sglang.srt.managers.io_struct import (
     SeparateReasoningReqInput,
     SetInternalStateReq,
     SlowDownReqInput,
+    ToggleSpeculativeDecodingReqInput,
     UnloadLoRAAdapterReqInput,
     UpdateWeightFromDiskReqInput,
     UpdateWeightsFromDistributedReqInput,
@@ -1716,6 +1717,24 @@ async def continue_generation(
     await _global_state.tokenizer_manager.continue_generation(obj)
     return ORJSONResponse(
         content={"message": "Generation continued successfully.", "status": "ok"},
+        status_code=200,
+    )
+
+
+@app.post("/v1/engine/speculative_decoding")
+@auth_level(AuthLevel.ADMIN_OPTIONAL)
+async def toggle_speculative_decoding(obj: ToggleSpeculativeDecodingReqInput):
+    """Enable or disable speculative decoding at the next scheduler iteration."""
+    ret = await _global_state.tokenizer_manager.toggle_speculative_decoding(
+        obj.enabled
+    )
+    return ORJSONResponse(
+        content={
+            "status": "success" if ret.success else "ignored",
+            "requested_speculative_decoding_enabled": obj.enabled,
+            "speculative_decoding_enabled": ret.enabled,
+            "message": ret.message,
+        },
         status_code=200,
     )
 

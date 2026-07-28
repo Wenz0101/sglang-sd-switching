@@ -725,9 +725,10 @@ class SchedulerBatchResultProcessor:
         # Feed the adaptive controller now that accept_lens is on CPU,
         # instead of doing a synchronous GPU→CPU copy in the worker hot path.
         # BaseSpecWorker provides a no-op default for non-adaptive workers.
-        self.model_worker.on_verify_complete_cpu(
-            result.num_correct_drafts_per_req_cpu, batch_size=len(batch.reqs)
-        )
+        if result.speculative_decoding_enabled is not False:
+            self.model_worker.on_verify_complete_cpu(
+                result.num_correct_drafts_per_req_cpu, batch_size=len(batch.reqs)
+            )
 
         # Advance the grammar FSM over this batch's committed tokens (idempotent):
         # the EAGLE overlap path already did this inside verify() via the grammar
@@ -905,7 +906,7 @@ class SchedulerBatchResultProcessor:
         )
 
         self.metrics_reporter.num_generated_tokens += len(batch.reqs)
-        if not batch.spec_algorithm.is_none():
+        if batch.use_speculative_decoding():
             self.metrics_reporter.update_spec_metrics(
                 batch.batch_size(),
                 result.num_correct_drafts,
@@ -951,7 +952,7 @@ class SchedulerBatchResultProcessor:
             # next_token_id is a per-req list: 1 token for non-spec, the verified
             # run for spec (already grammar-truncated in _resolve_spec_v2_tokens).
             next_token_id = next_token_ids[i]
-            is_spec = not batch.spec_algorithm.is_none()
+            is_spec = batch.use_speculative_decoding()
 
             req.output_ids.extend(next_token_id)
             new_accept_len = len(next_token_id)
@@ -1027,7 +1028,7 @@ class SchedulerBatchResultProcessor:
         next_token_logprobs = None
         # Normalize to a uniform per-req list of accepted tokens (List[List[int]]):
         # spec unpacks the padded verify output; non-spec wraps its single token.
-        if not batch.spec_algorithm.is_none():
+        if batch.use_speculative_decoding():
             next_token_ids = self._resolve_spec_v2_tokens(result, batch)
         else:
             # CUDA workers return a device tensor, MLX a host list[int]; both -> list.
@@ -1066,7 +1067,7 @@ class SchedulerBatchResultProcessor:
     ) -> None:
         # accepted_ids is already a per-req list; non-spec logprobs are flat, so
         # the scalar logprob still needs wrapping.
-        if not batch.spec_algorithm.is_none():
+        if batch.use_speculative_decoding():
             accepted_logprobs = next_token_logprobs[i]
             accepted_ids = next_token_id
             max_accept = len(accepted_logprobs)
@@ -1347,7 +1348,7 @@ class SchedulerBatchResultProcessor:
         """
         interval = mamba_track_grid(self.tree_cache.page_size)
 
-        if batch.spec_algorithm.is_none():
+        if not batch.use_speculative_decoding():
             lookahead = req.decode_batch_idx - batch.mamba_decode_batch_idx_cpu[i]
             committed_len = req.kv.kv_committed_len - lookahead
             if committed_len % interval == 0:
