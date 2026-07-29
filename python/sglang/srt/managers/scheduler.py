@@ -2184,6 +2184,14 @@ class Scheduler(
             != self._runtime_spec_decoding_enabled
         )
 
+    def _complete_runtime_spec_recovery_iteration(
+        self, batch: ScheduleBatch
+    ) -> None:
+        """Consume the one-shot recovery marker after a successful forward."""
+        batch.speculative_recovery_iteration = False
+        self._runtime_spec_recovery_armed = False
+        self._runtime_spec_recovery_inflight = True
+
     def _apply_runtime_spec_transition(self) -> None:
         """Apply an SD/NONSD switch at a batch lifecycle boundary."""
         if (
@@ -4413,8 +4421,12 @@ class Scheduler(
                 use_speculative_decoding
             )
             if is_speculative_recovery:
-                self._runtime_spec_recovery_armed = False
-                self._runtime_spec_recovery_inflight = True
+                # Recovery is a one-shot iteration.  Leaving this marker on the
+                # running batch makes the first fully enabled SD iteration call
+                # recovery again, after the target runner has already switched
+                # back to TARGET_VERIFY.  That feeds EagleDraftInput to the
+                # verify prefill metadata path and crashes FlashInfer.
+                self._complete_runtime_spec_recovery_iteration(batch)
             ret = batch_result
         else:  # embedding or reward model
             if self.enable_overlap:

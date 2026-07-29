@@ -273,6 +273,19 @@ def test_scheduler_enable_switches_after_recovery_iteration():
     assert not scheduler._runtime_spec_transition_pending()
 
 
+def test_scheduler_recovery_marker_is_consumed_after_successful_iteration():
+    scheduler = object.__new__(Scheduler)
+    scheduler._runtime_spec_recovery_armed = True
+    scheduler._runtime_spec_recovery_inflight = False
+    batch = SimpleNamespace(speculative_recovery_iteration=True)
+
+    scheduler._complete_runtime_spec_recovery_iteration(batch)
+
+    assert batch.speculative_recovery_iteration is False
+    assert scheduler._runtime_spec_recovery_armed is False
+    assert scheduler._runtime_spec_recovery_inflight is True
+
+
 def test_disabled_iteration_does_not_update_adaptive_controller():
     processor = object.__new__(SchedulerBatchResultProcessor)
     object.__setattr__(processor, "model_worker", MagicMock())
