@@ -286,6 +286,36 @@ def test_scheduler_recovery_marker_is_consumed_after_successful_iteration():
     assert scheduler._runtime_spec_recovery_inflight is True
 
 
+def test_scheduler_discards_mixed_prefill_spec_info_when_disabling():
+    scheduler = object.__new__(Scheduler)
+    scheduler.draft_worker = SimpleNamespace(_runtime_toggle_supported=True)
+    scheduler._runtime_spec_decoding_enabled = True
+    scheduler._runtime_spec_decoding_requested = False
+    scheduler._runtime_spec_recovery_inflight = False
+    scheduler.running_batch = SimpleNamespace(spec_info="running-sd-state")
+    scheduler.last_batch = SimpleNamespace(spec_info=None)
+
+    scheduler._discard_stale_runtime_spec_info_before_merge()
+
+    assert scheduler.running_batch.spec_info is None
+    assert scheduler.last_batch.spec_info is None
+
+
+def test_scheduler_preserves_rebuilt_spec_info_after_recovery():
+    scheduler = object.__new__(Scheduler)
+    scheduler.draft_worker = SimpleNamespace(_runtime_toggle_supported=True)
+    scheduler._runtime_spec_decoding_enabled = False
+    scheduler._runtime_spec_decoding_requested = True
+    scheduler._runtime_spec_recovery_inflight = True
+    scheduler.running_batch = SimpleNamespace(spec_info="fresh-recovery-state")
+    scheduler.last_batch = SimpleNamespace(spec_info="fresh-recovery-state")
+
+    scheduler._discard_stale_runtime_spec_info_before_merge()
+
+    assert scheduler.running_batch.spec_info == "fresh-recovery-state"
+    assert scheduler.last_batch.spec_info == "fresh-recovery-state"
+
+
 def test_disabled_iteration_does_not_update_adaptive_controller():
     processor = object.__new__(SchedulerBatchResultProcessor)
     object.__setattr__(processor, "model_worker", MagicMock())

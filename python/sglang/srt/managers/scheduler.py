@@ -2192,6 +2192,36 @@ class Scheduler(
         self._runtime_spec_recovery_armed = False
         self._runtime_spec_recovery_inflight = True
 
+    def _discard_stale_runtime_spec_info_before_merge(self) -> None:
+        """Drop SD-only batch state before merging batches for NONSD.
+
+        A toggle can arrive between two prefill iterations.  In that case an
+        SD prefill batch carries EagleDraftInput while the following NONSD
+        prefill batch carries no spec_info.  ScheduleBatch.merge_batch assumes
+        both sides were produced in the same mode, so normalize both sides
+        before that merge.  Preserve the freshly rebuilt EagleDraftInput after
+        a recovery iteration; the next transition consumes it when enabling
+        full speculation.
+        """
+        if not getattr(
+            self.draft_worker, "_runtime_toggle_supported", False
+        ):
+            return
+
+        preserve_spec_info = (
+            self._runtime_spec_decoding_requested
+            and (
+                self._runtime_spec_decoding_enabled
+                or self._runtime_spec_recovery_inflight
+            )
+        )
+        if preserve_spec_info:
+            return
+
+        self.running_batch.spec_info = None
+        if self.last_batch is not None:
+            self.last_batch.spec_info = None
+
     def _apply_runtime_spec_transition(self) -> None:
         """Apply an SD/NONSD switch at a batch lifecycle boundary."""
         if (
@@ -3498,6 +3528,8 @@ class Scheduler(
         self._abort_on_running_timeout(running_batch)
         if self.dllm_config is not None:
             self.dllm_manager.filter_finished_reqs()
+
+        self._discard_stale_runtime_spec_info_before_merge()
 
         # Merge the prefill batch into the running batch
         chunked_req_to_exclude = set()
