@@ -70,6 +70,10 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
     verify_logits_adjustments_are_noop,
 )
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.speculative.runtime_spec_toggle import (
+    build_target_only_runtime_states,
+)
 from sglang.srt.speculative.spec_utils import (
     GrammarTree,
     build_grammar_vocab_mask,
@@ -323,6 +327,13 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         self._forced_budget_frac: Optional[float] = None
         self._need_mamba_verify_commit = False
+        self.speculative_decoding_enabled = True
+        self._runtime_toggle_supported = True
+        self._enabled_runtime_state = None
+        self._target_only_attn_backend = None
+        self._target_only_graph_runner = None
+        self._target_recovery_attn_backend = None
+        self._target_recovery_graph_runner = None
 
         self._observers = DsparkStepObservers(
             planner=self._verify_planner,
@@ -420,6 +431,109 @@ class DSparkWorkerV2(BaseSpecWorker):
             self._draft_worker.init_cuda_graphs(
                 capture_decode_cuda_graph=capture_decode_cuda_graph
             )
+        self._enabled_runtime_state = (
+            self.model_runner.attn_backend,
+            self.model_runner.decode_cuda_graph_runner,
+            self.model_runner.spec_algorithm,
+        )
+        target_hooks = self.model_runner.capture_tail_hooks
+        if self._verify_epilogue is not None:
+            verify_hook = self._verify_epilogue.capture_hook
+            self.model_runner.capture_tail_hooks = [
+                hook for hook in target_hooks if hook != verify_hook
+            ]
+        try:
+            (
+                self._target_only_attn_backend,
+                self._target_only_graph_runner,
+                self._target_recovery_attn_backend,
+                self._target_recovery_graph_runner,
+                _,
+            ) = build_target_only_runtime_states(self.model_runner)
+        finally:
+            self.model_runner.capture_tail_hooks = target_hooks
+
+    def prepare_speculative_recovery(self) -> None:
+        self.model_runner.spec_algorithm = SpeculativeAlgorithm.NONE
+        self.model_runner.attn_backend = self._target_recovery_attn_backend
+        self.model_runner.decode_cuda_graph_runner = self._target_recovery_graph_runner
+
+    def cancel_speculative_recovery(self) -> None:
+        self.model_runner.spec_algorithm = SpeculativeAlgorithm.NONE
+        self.model_runner.attn_backend = self._target_only_attn_backend
+        self.model_runner.decode_cuda_graph_runner = self._target_only_graph_runner
+
+    def toggle_speculative_decoding(self, enabled: bool) -> tuple[bool, bool, str]:
+        if self._enabled_runtime_state is None or self._target_only_attn_backend is None:
+            return False, self.speculative_decoding_enabled, (
+                "Runtime speculative decoding states are not initialized."
+            )
+        if enabled == self.speculative_decoding_enabled:
+            return True, enabled, "Speculative decoding state is unchanged."
+
+        if enabled:
+            attn_backend, graph_runner, spec_algorithm = self._enabled_runtime_state
+            self.model_runner.spec_algorithm = spec_algorithm
+            self.model_runner.attn_backend = attn_backend
+            self.model_runner.decode_cuda_graph_runner = graph_runner
+        else:
+            self.model_runner.spec_algorithm = SpeculativeAlgorithm.NONE
+            self.model_runner.attn_backend = self._target_only_attn_backend
+            self.model_runner.decode_cuda_graph_runner = self._target_only_graph_runner
+
+        self.speculative_decoding_enabled = enabled
+        return True, enabled, "Speculative decoding state switched."
+
+    def forward_batch_generation_recovery(
+        self,
+        batch: ScheduleBatch,
+        on_publish=None,
+        grammar_barrier=None,
+        pp_proxy_tensors=None,
+    ):
+        """Seed DSpark's draft KV from one target-only decode iteration."""
+        batch_output = self.target_worker.forward_batch_generation(
+            batch,
+            pp_proxy_tensors=pp_proxy_tensors,
+            capture_hidden_mode=CaptureHiddenMode.FULL,
+        )
+        batch_output.new_seq_lens = batch.seq_lens
+        if on_publish is not None:
+            on_publish(batch_output.new_seq_lens)
+
+        if batch.forward_mode.is_decode() and batch.batch_size() > 0:
+            hidden_states = batch_output.logits_output.hidden_states
+            if hidden_states is None:
+                raise RuntimeError("DSpark recovery requires target hidden states.")
+            if batch.out_cache_loc is None:
+                raise RuntimeError("DSpark recovery expected out_cache_loc, but got None.")
+            prefix_lens = batch.seq_lens.to(torch.int32) - 1
+            ctx_lens = torch.ones_like(prefix_lens, dtype=torch.int32)
+            positions, _ = compute_position(
+                self.model_runner.prefill_attention_backend_str,
+                prefix_lens,
+                ctx_lens,
+                batch.batch_size(),
+            )
+            state_slot = final_pos = None
+            if is_unified_kv_triton():
+                state_slot = batch.req_pool_indices.to(
+                    device=self.device, dtype=torch.int64
+                )
+                final_pos = prefix_lens.to(dtype=torch.int64)
+            self._kv_injector.inject_target_hidden(
+                target_hidden=hidden_states,
+                cache_loc=batch.out_cache_loc,
+                positions=positions,
+                state_slot=state_slot,
+                final_pos=final_pos,
+            )
+            batch_output.logits_output.hidden_states = None
+            batch_output.next_draft_input = make_next_draft_input(
+                bonus_tokens=batch_output.next_token_ids,
+                new_seq_lens=batch.seq_lens,
+            )
+        return batch_output
 
     def _maybe_build_draft_sampler(self, *, available_memory_gb: float):
         return maybe_build_draft_sampler(

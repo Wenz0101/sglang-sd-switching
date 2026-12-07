@@ -62,6 +62,9 @@ from sglang.srt.speculative.draft_worker_common import (
 )
 from sglang.srt.speculative.dspark_components.dspark_draft import resolve_greedy_mask
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.speculative.runtime_spec_toggle import (
+    build_target_only_runtime_states,
+)
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.speculative.spec_utils import (
     SIMULATE_ACC_LEN,
@@ -417,6 +420,13 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._bonus_id_bufs: List[torch.Tensor] = []
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
+        self.speculative_decoding_enabled = True
+        self._runtime_toggle_supported = True
+        self._enabled_runtime_state = None
+        self._target_only_attn_backend = None
+        self._target_only_graph_runner = None
+        self._target_recovery_attn_backend = None
+        self._target_recovery_graph_runner = None
 
     @property
     def draft_worker(self):
@@ -490,6 +500,96 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_worker.init_cuda_graphs(
             capture_decode_cuda_graph=capture_decode_cuda_graph
         )
+        target_model_runner = self.target_worker.model_runner
+        self._enabled_runtime_state = (
+            target_model_runner.attn_backend,
+            target_model_runner.decode_cuda_graph_runner,
+            target_model_runner.spec_algorithm,
+        )
+        (
+            self._target_only_attn_backend,
+            self._target_only_graph_runner,
+            self._target_recovery_attn_backend,
+            self._target_recovery_graph_runner,
+            _,
+        ) = build_target_only_runtime_states(target_model_runner)
+
+    def prepare_speculative_recovery(self) -> None:
+        target_model_runner = self.target_worker.model_runner
+        target_model_runner.spec_algorithm = SpeculativeAlgorithm.NONE
+        target_model_runner.attn_backend = self._target_recovery_attn_backend
+        target_model_runner.decode_cuda_graph_runner = self._target_recovery_graph_runner
+
+    def cancel_speculative_recovery(self) -> None:
+        target_model_runner = self.target_worker.model_runner
+        target_model_runner.spec_algorithm = SpeculativeAlgorithm.NONE
+        target_model_runner.attn_backend = self._target_only_attn_backend
+        target_model_runner.decode_cuda_graph_runner = self._target_only_graph_runner
+
+    def toggle_speculative_decoding(self, enabled: bool) -> tuple[bool, bool, str]:
+        if self._enabled_runtime_state is None or self._target_only_attn_backend is None:
+            return False, self.speculative_decoding_enabled, (
+                "Runtime speculative decoding states are not initialized."
+            )
+        if enabled == self.speculative_decoding_enabled:
+            return True, enabled, "Speculative decoding state is unchanged."
+
+        target_model_runner = self.target_worker.model_runner
+        if enabled:
+            attn_backend, graph_runner, spec_algorithm = self._enabled_runtime_state
+            target_model_runner.spec_algorithm = spec_algorithm
+            target_model_runner.attn_backend = attn_backend
+            target_model_runner.decode_cuda_graph_runner = graph_runner
+        else:
+            target_model_runner.spec_algorithm = SpeculativeAlgorithm.NONE
+            target_model_runner.attn_backend = self._target_only_attn_backend
+            target_model_runner.decode_cuda_graph_runner = self._target_only_graph_runner
+
+        self.speculative_decoding_enabled = enabled
+        return True, enabled, "Speculative decoding state switched."
+
+    def forward_batch_generation_recovery(
+        self,
+        batch: ScheduleBatch,
+        on_publish=None,
+        grammar_barrier=None,
+        pp_proxy_tensors=None,
+    ):
+        """Run one ordinary target decode and seed DFlash's target-hidden KV."""
+        batch_output = self.target_worker.forward_batch_generation(
+            batch,
+            pp_proxy_tensors=pp_proxy_tensors,
+            capture_hidden_mode=CaptureHiddenMode.FULL,
+        )
+        batch_output.new_seq_lens = batch.seq_lens
+        if on_publish is not None:
+            on_publish(batch_output.new_seq_lens)
+
+        if batch.forward_mode.is_decode() and batch.batch_size() > 0:
+            hidden_states = batch_output.logits_output.hidden_states
+            if hidden_states is None:
+                raise RuntimeError("DFLASH recovery requires target hidden states.")
+            if batch.out_cache_loc is None:
+                raise RuntimeError("DFLASH recovery expected out_cache_loc, but got None.")
+            prefix_lens = batch.seq_lens.to(torch.int32) - 1
+            ctx_lens = torch.ones_like(prefix_lens, dtype=torch.int32)
+            positions, _ = compute_position(
+                self.model_runner.prefill_attention_backend_str,
+                prefix_lens,
+                ctx_lens,
+                batch.batch_size(),
+            )
+            self._append_target_hidden_to_draft_kv_by_loc(
+                target_hidden=hidden_states,
+                cache_loc=batch.out_cache_loc,
+                positions=positions,
+            )
+            batch_output.logits_output.hidden_states = None
+            batch_output.next_draft_input = self._make_next_draft_input_decode(
+                bonus_tokens=batch_output.next_token_ids,
+                new_seq_lens=batch.seq_lens,
+            )
+        return batch_output
 
     def _maybe_build_draft_sampler(self):
         def _eager(reason):
