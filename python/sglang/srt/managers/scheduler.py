@@ -1808,7 +1808,15 @@ class Scheduler(
         # Clearing matters: a phase that skips the publish then falls back to coarse.
         if not self._war_barrier_enabled:
             return
-        runner = self.model_worker.last_shared_read_runner
+        worker = (
+            self.model_worker
+            if (
+                self._runtime_spec_decoding_enabled
+                or self._runtime_spec_recovery_inflight
+            )
+            else self.tp_worker
+        )
+        runner = worker.last_shared_read_runner
         ev = runner.shared_read_done_event
         runner.shared_read_done_event = None
         if ev is not None and not envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get():
@@ -1967,7 +1975,7 @@ class Scheduler(
         # path for host-draft algorithms, not a pending migration.
         need_grammar_sync = (
             batch
-            and not batch.spec_algorithm.is_none()
+            and batch.use_speculative_decoding()
             and batch.grammar_needs_sync()
             and batch.forward_mode.is_decode()
             and len(self.result_queue) > 0
@@ -2239,9 +2247,12 @@ class Scheduler(
             # The preceding target-only iteration produced a fresh
             # EagleDraftInput. Full speculation can start in this iteration.
             self._runtime_spec_recovery_inflight = False
-        elif enabling and (
-            self.chunked_req is not None or not self.running_batch.is_empty()
-        ):
+        elif enabling and self.chunked_req is not None:
+            # A chunked prefill cannot seed EagleDraftInput for every active
+            # request. Keep serving it as NONSD, then recover the complete
+            # running batch after the final prefill chunk has been merged.
+            return
+        elif enabling and not self.running_batch.is_empty():
             # Mirror vLLM's handoff: the first enabled iteration remains a
             # one-token target decode and seeds the drafter for the next one.
             self._runtime_spec_recovery_armed = True
@@ -4021,7 +4032,7 @@ class Scheduler(
                 running_batch.prepare_for_decode()
                 new_batch.mix_with_running(running_batch)
                 new_batch.decoding_reqs = running_batch.reqs
-                if not self.enable_overlap and not self.spec_algorithm.is_none():
+                if not self.enable_overlap and running_batch.use_speculative_decoding():
                     # Non-overlap spec never writes the relay; stash the
                     # tails' pending tokens for the mixed input resolve.
                     last_tokens = torch.tensor(
@@ -4291,13 +4302,6 @@ class Scheduler(
                                 fwd_kwargs["grammar_barrier"] = (
                                     self._advance_pending_grammar
                                 )
-                            }
-                            if (
-                                use_speculative_decoding
-                                or is_speculative_recovery
-                            )
-                            else {}
-                        )
 
                         # FIXME: pp is not compatible with overlap
                         if is_speculative_recovery:

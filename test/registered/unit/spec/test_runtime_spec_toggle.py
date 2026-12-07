@@ -245,6 +245,33 @@ def test_scheduler_enable_arms_one_iteration_recovery_for_active_requests():
     scheduler.draft_worker.prepare_speculative_recovery.assert_called_once_with()
 
 
+def test_scheduler_enable_waits_for_chunked_prefill_before_recovery():
+    scheduler = object.__new__(Scheduler)
+    scheduler._runtime_spec_decoding_enabled = False
+    scheduler._runtime_spec_decoding_requested = True
+    scheduler._runtime_spec_recovery_armed = False
+    scheduler._runtime_spec_recovery_inflight = False
+    scheduler.chunked_req = object()
+    scheduler.running_batch = SimpleNamespace(is_empty=lambda: False)
+    scheduler.draft_worker = SimpleNamespace(
+        toggle_speculative_decoding=MagicMock(),
+        prepare_speculative_recovery=MagicMock(),
+    )
+
+    scheduler._apply_runtime_spec_transition()
+
+    assert scheduler._runtime_spec_transition_pending()
+    assert not scheduler._runtime_spec_recovery_armed
+    scheduler.draft_worker.prepare_speculative_recovery.assert_not_called()
+    scheduler.draft_worker.toggle_speculative_decoding.assert_not_called()
+
+    scheduler.chunked_req = None
+    scheduler._apply_runtime_spec_transition()
+
+    assert scheduler._runtime_spec_recovery_armed
+    scheduler.draft_worker.prepare_speculative_recovery.assert_called_once_with()
+
+
 def test_scheduler_enable_switches_after_recovery_iteration():
     scheduler = object.__new__(Scheduler)
     scheduler._runtime_spec_decoding_enabled = False

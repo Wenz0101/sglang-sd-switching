@@ -334,7 +334,7 @@ class SchedulerBatchResultProcessor:
                         not req.finished()
                         and batch.decoding_reqs
                         and req in batch.decoding_reqs
-                        and not batch.spec_algorithm.is_none()
+                        and batch.use_speculative_decoding()
                     ):
                         req.kv.kv_committed_len += 1
                     if req.finished():
@@ -923,7 +923,7 @@ class SchedulerBatchResultProcessor:
         # Folds the relay point's selection into the DAG and sets the finish
         # states the loop below observes. Beam + spec is rejected at admission.
         newly_finished_beam_groups = set()
-        if batch.spec_algorithm.is_none() and logits_output is not None:
+        if not batch.use_speculative_decoding() and logits_output is not None:
             newly_finished_beam_groups = self.beam_coordinator.commit_decode(batch)
 
         for i, req in enumerate(batch.reqs):
@@ -1240,7 +1240,7 @@ class SchedulerBatchResultProcessor:
                 req, batch, result, i
             )
 
-        if lazy and not batch.spec_algorithm.is_none():
+        if lazy and batch.use_speculative_decoding():
             # For spec, at_boundary means this step actually crossed an interval.
             self._mamba_lazy_spec_update(req, batch, i, at_boundary, track_seqlen)
             return

@@ -2912,7 +2912,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         # Same invariant as convert_decode_to_extend: the caller ran
         # prepare_for_decode, so a tail's prefix is its row length - 1.
-        if self.spec_algorithm.is_none():
+        if not self.use_speculative_decoding():
             running_prefix_lens = [s - 1 for s in running_batch.seq_lens_cpu.tolist()]
         else:
             # Spec rows sit at the committed base; seq_lens is rebuilt below.
@@ -2927,7 +2927,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.input_ids = None
         self.mix_running_indices = running_batch.req_pool_indices
         self.mix_running_indices_cpu = running_batch.req_pool_indices_cpu
-        if not self.spec_algorithm.is_none():
+        if self.use_speculative_decoding():
             # Spec keeps no per-step out_cache_loc on the running batch; gather
             # each tail's bonus slot at the committed length (rebound under overlap).
             tail_base = torch.tensor(

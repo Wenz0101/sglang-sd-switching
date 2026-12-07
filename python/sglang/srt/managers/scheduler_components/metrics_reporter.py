@@ -409,47 +409,6 @@ class SchedulerMetricsReporter:
         # Bonus tokens updated elsewhere
         self.num_generated_tokens += num_correct_drafts
 
-    def _consume_spec_interval_stats(self) -> Tuple[float, float, bool]:
-        """Return and reset speculative stats collected in this log interval.
-
-        Runtime NONSD keeps the engine's configured spec_algorithm unchanged,
-        so the counter is the source of truth for whether this interval
-        contains speculative samples.
-        """
-        if (
-            self.scheduler.spec_algorithm.is_none()
-            or self.spec_num_forward_ct <= 0
-        ):
-            self.spec_num_accept_tokens = 0
-            self.spec_num_forward_ct = 0
-            return 0.0, 0.0, False
-
-        spec_accept_length = (
-            self.spec_num_accept_tokens / self.spec_num_forward_ct
-        )
-        num_correct_drafts = (
-            self.spec_num_accept_tokens - self.spec_num_forward_ct
-        )
-        if self.scheduler.server_args.speculative_num_draft_tokens:
-            draft_per_round = (
-                self.scheduler.server_args.speculative_num_draft_tokens - 1
-            )
-        else:
-            draft_per_round = (
-                self.scheduler.server_args.speculative_num_steps or 0
-            )
-        total_draft_tokens = self.spec_num_forward_ct * draft_per_round
-        spec_accept_rate = (
-            num_correct_drafts / total_draft_tokens
-            if total_draft_tokens > 0
-            else 0.0
-        )
-        self.spec_total_num_accept_tokens += self.spec_num_accept_tokens
-        self.spec_total_num_forward_ct += self.spec_num_forward_ct
-        self.spec_num_accept_tokens = 0
-        self.spec_num_forward_ct = 0
-        return spec_accept_length, spec_accept_rate, True
-
     def _init_estimated_perf_constants(self) -> None:
         model_config = self.scheduler.model_config
         hf_text_config = model_config.hf_text_config
