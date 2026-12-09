@@ -1232,34 +1232,39 @@ class EAGLEWorkerV2(BaseSpecWorker):
         target_model_runner.spec_algorithm = SpeculativeAlgorithm.NONE
         try:
             def build_target_state(return_hidden_states: bool):
-                target_model_runner.server_args.enable_return_hidden_states = (
-                    return_hidden_states
-                )
-                backup_init = target_model_runner.init_new_workspace
-                try:
-                    # SD, ordinary NONSD and recovery NONSD are mutually
-                    # exclusive runtime states. Their attention metadata must
-                    # be independent, but FlashInfer's scratch workspace can
-                    # safely be shared and otherwise costs 512 MiB per backend
-                    # for Qwen3.
-                    attn_backend = target_model_runner._get_attention_backend(
-                        init_new_workspace=False
-                    )
-                finally:
-                    target_model_runner.init_new_workspace = backup_init
+                # Resolved ServerArgs are immutable. Graph/backend setup reads
+                # the published feature config, so scope the hidden-state mode
+                # override there while these NONSD states are constructed.
+                with get_exec().features.override(
+                    enable_return_hidden_states=return_hidden_states
+                ):
+                    backup_init = target_model_runner.init_new_workspace
+                    try:
+                        # SD, ordinary NONSD and recovery NONSD are mutually
+                        # exclusive runtime states. Their attention metadata must
+                        # be independent, but FlashInfer's scratch workspace can
+                        # safely be shared and otherwise costs 512 MiB per backend
+                        # for Qwen3.
+                        attn_backend = target_model_runner._get_attention_backend(
+                            init_new_workspace=False
+                        )
+                    finally:
+                        target_model_runner.init_new_workspace = backup_init
 
-                graph_runner = None
-                if not check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED):
-                    TargetGraphRunnerCls = (
-                        NPUGraphRunner if _is_npu else DecodeCudaGraphRunner
-                    )
-                    graph_runner_kwargs = {"attn_backend": attn_backend}
-                    if not _is_npu:
-                        graph_runner_kwargs["capture_bs_override"] = nonsd_capture_bs
-                    graph_runner = TargetGraphRunnerCls(
-                        target_model_runner, **graph_runner_kwargs
-                    )
-                return attn_backend, graph_runner
+                    graph_runner = None
+                    if not check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED):
+                        TargetGraphRunnerCls = (
+                            NPUGraphRunner if _is_npu else DecodeCudaGraphRunner
+                        )
+                        graph_runner_kwargs = {"attn_backend": attn_backend}
+                        if not _is_npu:
+                            graph_runner_kwargs[
+                                "capture_bs_override"
+                            ] = nonsd_capture_bs
+                        graph_runner = TargetGraphRunnerCls(
+                            target_model_runner, **graph_runner_kwargs
+                        )
+                    return attn_backend, graph_runner
 
             target_attn_backend, target_graph_runner = build_target_state(
                 original_return_hidden_states
@@ -1274,9 +1279,6 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 ) = build_target_state(True)
         finally:
             target_model_runner.spec_algorithm = original_algorithm
-            target_model_runner.server_args.enable_return_hidden_states = (
-                original_return_hidden_states
-            )
 
         log_info_on_rank0(
             logger,

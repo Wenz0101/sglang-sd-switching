@@ -1723,7 +1723,9 @@ async def continue_generation(
 
 @app.post("/v1/engine/speculative_decoding")
 @auth_level(AuthLevel.ADMIN_OPTIONAL)
-async def toggle_speculative_decoding(obj: ToggleSpeculativeDecodingReqInput):
+async def toggle_speculative_decoding(
+    obj: Annotated[ToggleSpeculativeDecodingReqInput, Body()],
+):
     """Enable or disable speculative decoding at the next scheduler iteration."""
     ret = await _global_state.tokenizer_manager.toggle_speculative_decoding(
         obj.enabled

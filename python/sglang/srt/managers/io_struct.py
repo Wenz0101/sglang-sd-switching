@@ -1667,13 +1667,11 @@ class FlushCacheReqOutput(BaseReq, kw_only=True):
     message: str = ""
 
 
-@dataclass
-class ToggleSpeculativeDecodingReqInput(BaseReq):
+class ToggleSpeculativeDecodingReqInput(BaseReq, kw_only=True):
     enabled: bool
 
 
-@dataclass
-class ToggleSpeculativeDecodingReqOutput(BaseReq):
+class ToggleSpeculativeDecodingReqOutput(BaseReq, kw_only=True):
     success: bool
     enabled: bool
     message: str = ""

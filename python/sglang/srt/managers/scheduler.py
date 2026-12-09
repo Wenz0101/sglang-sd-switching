@@ -4533,14 +4533,23 @@ class Scheduler(
         if batch_result.next_draft_input is not None:
             payload = RelayPayload.from_draft_input(batch_result.next_draft_input)
         elif batch_result.has_sampled_token_ids:
-            payload = RelayPayload(bonus_tokens=batch_result.next_token_ids)
+            payload = None
         else:
             return
         if batch.beam_tail is not None:
             # The worker sliced the tail off before sampling, so sampled tokens
             # cover only the reqs-aligned rows; the coordinator relays the rest.
             future_indices = future_indices[: batch.beam_tail.num_base_rows]
-        self.future_map.stash(future_indices, payload)
+        if payload is None:
+            # Match the non-spec relay contract: only publish sampled tokens.
+            # The FutureMap remains configured for the engine's speculative
+            # algorithm across runtime toggles, so stash() would also expect
+            # SD-only top-k and hidden-state tensors from this NONSD iteration.
+            self.future_map.stash_bonus_tokens(
+                future_indices, batch_result.next_token_ids
+            )
+        else:
+            self.future_map.stash(future_indices, payload)
         self.beam_coordinator.maybe_select_and_relay(
             batch, batch_result, chunked_req=self.chunked_req
         )

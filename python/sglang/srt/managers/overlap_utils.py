@@ -133,8 +133,9 @@ class ResolvedConfidence(msgspec.Struct):
 @dataclass
 class RelayPayload:
     """Per-iteration stash payload for the FutureMap bufs. Non-spec fills only
-    `bonus_tokens`; which spec extras get relayed is decided by
-    `FutureMap.spec_algo`, not by this payload's shape."""
+    `bonus_tokens`. A runtime SD toggle can leave `FutureMap.spec_algo` set to
+    a speculative algorithm while the current payload has no spec extras, so
+    stash writes each optional field only when that payload provides it."""
 
     bonus_tokens: Optional[torch.Tensor]
     topk_p: Optional[torch.Tensor] = None
@@ -611,12 +612,14 @@ class FutureMap:
             self.output_tokens_buf.dtype
         )
 
-        if self.need_topk:
+        if self.need_topk and payload.topk_p is not None:
+            if payload.topk_index is None:
+                raise ValueError("Relay payload has topk_p but no topk_index")
             self.topk_p_buf[indices] = payload.topk_p.to(self.topk_p_buf.dtype)
             self.topk_index_buf[indices] = payload.topk_index.to(
                 self.topk_index_buf.dtype
             )
-        if self.need_hidden_states:
+        if self.need_hidden_states and payload.hidden_states is not None:
             self.hidden_states_buf[indices] = payload.hidden_states.to(
                 self.hidden_states_buf.dtype
             )
